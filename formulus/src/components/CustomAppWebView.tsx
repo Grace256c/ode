@@ -18,6 +18,7 @@ import { appEvents, Listener } from '../webview/FormulusMessageHandlers';
 import { FormInitData } from '../webview/FormulusInterfaceDefinition';
 import { colors } from '../theme/colors';
 import { loadSettingsHydrationFromStorage } from '../services/SettingsHydrationCache';
+import { formOpeningTraces } from '../diagnostics/FormOpeningTrace';
 import { logger } from '../diagnostics/logger';
 import { getActiveProfile } from '../profiles/ProfileRuntime';
 import { profileRegistry } from '../profiles/ProfileRegistry';
@@ -36,6 +37,7 @@ export interface CustomAppWebViewHandle {
 
 interface CustomAppWebViewProps {
   appUrl: string;
+  timingOperationId?: string;
   appName?: string; // To identify the source of logs
   onLoadEndProp?: () => void; // Propagate WebView's onLoadEnd event
   onCanGoBackChange?: (canGoBack: boolean) => void; // Notify parent when WebView back-navigability changes
@@ -184,6 +186,7 @@ const CustomAppWebView = forwardRef<
   (
     {
       appUrl,
+      timingOperationId,
       appName,
       onLoadEndProp,
       onCanGoBackChange,
@@ -265,7 +268,11 @@ const CustomAppWebView = forwardRef<
     }, [profileInjection]);
 
     const messageManager = useMemo(() => {
-      const manager = new FormulusWebViewMessageManager(webViewRef, appName);
+      const manager = new FormulusWebViewMessageManager(
+        webViewRef,
+        appName,
+        timingOperationId,
+      );
 
       // Extend the message manager to handle API recovery requests
       const originalHandleMessage = manager.handleWebViewMessage;
@@ -350,7 +357,7 @@ const CustomAppWebView = forwardRef<
       };
 
       return manager;
-    }, [appName]);
+    }, [appName, timingOperationId]);
 
     useEffect(() => () => messageManager.reset(), [messageManager]);
 
@@ -415,6 +422,7 @@ const CustomAppWebView = forwardRef<
     );
 
     const handleError = (syntheticEvent: SyntheticEvent) => {
+      formOpeningTraces.recordLoad(timingOperationId, false);
       const { nativeEvent } = syntheticEvent;
       console.error(
         '[CustomAppWebView] WebView error',
@@ -508,6 +516,7 @@ const CustomAppWebView = forwardRef<
         onNavigationStateChange={handleNavigationStateChange}
         onMessage={messageManager.handleWebViewMessage}
         onError={handleError}
+        onLoad={() => formOpeningTraces.recordLoad(timingOperationId, true)}
         onLoadStart={() =>
           logger.debug('webview', `starting load (${appName || 'Default'})`)
         }

@@ -13,6 +13,7 @@ import { I18nextProvider } from 'react-i18next';
 import 'react-native-url-polyfill/auto';
 import { FormService } from './src/services/FormService';
 import { runAttachmentLayoutMigrationV2 } from './src/services/attachmentStorage';
+import { formOpeningTraces } from './src/diagnostics/FormOpeningTrace';
 import { profileActivity } from './src/profiles/ProfileActivity';
 import { SyncProvider } from './src/contexts/SyncContext';
 import { AppThemeProvider, useAppTheme } from './src/contexts/AppThemeContext';
@@ -129,6 +130,7 @@ function AppInner(): React.JSX.Element {
   );
 
   const closeFormplayerEntry = React.useCallback((entryId: string) => {
+    formOpeningTraces.finish(entryId, 'cancelled');
     formplayerModalRefs.current.delete(entryId);
     setFormplayerStack(current =>
       current.filter(entry => entry.id !== entryId),
@@ -190,6 +192,7 @@ function AppInner(): React.JSX.Element {
         const forms = formService.getFormSpecs();
 
         if (forms.length === 0) {
+          formOpeningTraces.finish(operationId, 'failed');
           Alert.alert(
             'No Forms Available',
             'No forms are available. Please sync forms first.',
@@ -199,6 +202,7 @@ function AppInner(): React.JSX.Element {
 
         const formSpec = forms.find(form => form.id === formType);
         if (!formSpec) {
+          formOpeningTraces.finish(operationId, 'failed');
           Alert.alert(
             'Form Not Found',
             `Form "${formType}" not found. Please sync forms first.`,
@@ -206,6 +210,7 @@ function AppInner(): React.JSX.Element {
           return;
         }
 
+        formOpeningTraces.mark(operationId, 'spec');
         const entryId =
           operationId ||
           `${formType}_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
@@ -224,6 +229,7 @@ function AppInner(): React.JSX.Element {
         setFormplayerStack(current => [...current, entry]);
         initializeStackEntry(entry);
       } catch (error) {
+        formOpeningTraces.finish(operationId, 'failed');
         console.error('[App] Error opening formplayer:', error);
         Alert.alert(
           'Error',
@@ -283,11 +289,13 @@ function AppInner(): React.JSX.Element {
             key={entry.id}
             ref={instance => {
               if (instance) {
+                formOpeningTraces.mark(entry.operationId, 'modal');
                 formplayerModalRefs.current.set(entry.id, instance);
               } else {
                 formplayerModalRefs.current.delete(entry.id);
               }
             }}
+            timingOperationId={entry.id}
             visible={true}
             isActive={index === formplayerStack.length - 1}
             onClose={() => {

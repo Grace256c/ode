@@ -41,6 +41,7 @@ import {
   odeFormplayerHeaderHeight,
 } from '../theme/odeDesign';
 import { FormSpec, FormService } from '../services';
+import { formOpeningTraces } from '../diagnostics/FormOpeningTrace';
 import { collectLinkedFormIds } from '../utils/collectLinkedFormIds';
 import { ExtensionService } from '../services/ExtensionService';
 import RNFS from 'react-native-fs';
@@ -82,6 +83,7 @@ async function buildLinkedFormSpecs(
 
 interface FormplayerModalProps {
   visible: boolean;
+  timingOperationId?: string;
   isActive?: boolean;
   onClose: () => void;
 }
@@ -109,7 +111,7 @@ export interface FormplayerModalHandle {
 }
 
 const FormplayerModal = forwardRef<FormplayerModalHandle, FormplayerModalProps>(
-  ({ visible, isActive = true, onClose }, ref) => {
+  ({ visible, isActive = true, onClose, timingOperationId }, ref) => {
     const webViewRef = useRef<CustomAppWebViewHandle>(null);
     // Snapshot the opening spec; bundle/cache refreshes must not change this session.
     const sessionFormVersionRef = useRef('1.0');
@@ -378,6 +380,7 @@ const FormplayerModal = forwardRef<FormplayerModalHandle, FormplayerModalProps>(
       skipDraftSelection: boolean = false,
     ) =>
       profileActivity.run('Formplayer initialize', async () => {
+        formOpeningTraces.mark(operationId, 'native');
         // Check if WebView is ready, if not log a warning (retry logic will handle it)
         if (!webViewReady) {
           console.warn(
@@ -452,6 +455,7 @@ const FormplayerModal = forwardRef<FormplayerModalHandle, FormplayerModalProps>(
         };
 
         // Load extensions for this form
+        formOpeningTraces.mark(operationId, 'extensionStart');
         const customAppPath = profilePaths.app();
         let extensions = undefined;
         try {
@@ -519,6 +523,7 @@ const FormplayerModal = forwardRef<FormplayerModalHandle, FormplayerModalProps>(
         }
 
         if (!formType.schema) {
+          formOpeningTraces.finish(operationId, 'failed');
           console.error(
             'FormplayerModal: formType.schema is null/undefined for form:',
             formType.id,
@@ -638,7 +643,15 @@ const FormplayerModal = forwardRef<FormplayerModalHandle, FormplayerModalProps>(
           );
         }
 
+        formOpeningTraces.mark(operationId, 'extensions');
+        formOpeningTraces.measure(operationId, {
+          renderers: Object.keys(customQuestionTypes?.custom_types ?? {})
+            .length,
+          validators: Object.keys(customQuestionTypes?.validators ?? {}).length,
+        });
+
         const formInitData = {
+          operationId: operationId ?? undefined,
           formType: formType.id,
           observationId: observationId,
           params: formParams,
@@ -653,7 +666,9 @@ const FormplayerModal = forwardRef<FormplayerModalHandle, FormplayerModalProps>(
           linkedFormSpecs: await buildLinkedFormSpecs(formType.schema),
         } as FormInitData;
 
+        formOpeningTraces.mark(operationId, 'prepared');
         if (!webViewRef.current) {
+          formOpeningTraces.finish(operationId, 'failed');
           console.warn(
             'FormplayerModal: WebView ref is not available when trying to initialize form',
           );
@@ -663,6 +678,7 @@ const FormplayerModal = forwardRef<FormplayerModalHandle, FormplayerModalProps>(
         try {
           await webViewRef.current.sendFormInit(formInitData);
         } catch (error) {
+          formOpeningTraces.finish(operationId, 'failed');
           console.error(
             'FormplayerModal: Error sending form init data:',
             error,
@@ -919,6 +935,7 @@ const FormplayerModal = forwardRef<FormplayerModalHandle, FormplayerModalProps>(
               appUrl={formplayerUri}
               iosReadAccessUrl={formplayerReadAccessUrl}
               appName="Formplayer"
+              timingOperationId={timingOperationId}
               backgroundColor={themeColors.background as string}
               onLoadEndProp={handleWebViewLoad}
               onDraftFlushed={handleDraftFlushed}

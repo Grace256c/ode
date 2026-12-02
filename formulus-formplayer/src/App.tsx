@@ -119,6 +119,11 @@ import type { KeyboardPrimaryEnterKeyHint } from './utils/keyboardEnterKeyHint';
 import { additionalErrorsForDisplay } from './utils/additionalErrorsForDisplay';
 
 import ErrorBoundary from './components/ErrorBoundary';
+import {
+  FormOpeningPaintMark,
+  readDraftForOpening,
+  reportFormOpening,
+} from './components/FormOpeningPaintMark';
 import { draftService } from './services/DraftService';
 import { initializeFormplayerStorage } from './services/ProfileStorage';
 import { DraftFlushQueue } from './services/DraftFlushQueue';
@@ -474,6 +479,8 @@ function App() {
   const [showFinalizeMessage, setShowFinalizeMessage] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [formInitData, setFormInitData] = useState<FormInitData | null>(null);
+  const [initializedOperationId, setInitializedOperationId] =
+    useState<string>();
   /** Local draft identity for new observations only (not sent over the native bridge). */
   const [draftSessionKey, setDraftSessionKey] = useState<string | null>(null);
   const [showDraftSelector, setShowDraftSelector] = useState(false);
@@ -819,7 +826,6 @@ function App() {
             : null;
 
         if (savedData && Object.keys(savedData).length > 0) {
-          console.log('Preloading saved data:', savedData);
           setData(
             await prepareInitialFormData(
               savedData as Record<string, unknown>,
@@ -843,18 +849,15 @@ function App() {
             formSchemaTyped,
           );
           const withSticky = applyStickyDefaults(withTokens, relevantSticky);
-          console.log('Preloading initialization form values:', withSticky);
           setData(await prepareInitialFormData(withSticky, formSchemaTyped));
         } else {
           const defaultData = applySchemaDefaultTokens(
             initialFormDataFromParams(params),
             formSchemaTyped,
           );
-          console.log('Preloading initialization form values:', defaultData);
           setData(await prepareInitialFormData(defaultData, formSchemaTyped));
         }
 
-        console.log('Form params (if any, beyond schemas/data):', params);
         setLoadError(null); // Clear any previous load errors
 
         if (
@@ -869,9 +872,12 @@ function App() {
             }),
           );
         }
+        reportFormOpening(initData.operationId, 'initialized');
+        setInitializedOperationId(initData.operationId);
         setIsLoading(false);
         isLoadingRef.current = false;
       } catch (error) {
+        reportFormOpening(initData.operationId, 'failed');
         console.error('Error initializing form:', error);
         const errorMessage =
           error instanceof Error
@@ -902,8 +908,6 @@ function App() {
   // Handler for data received via window.onFormInit
   const handleFormInitByNative = useCallback(
     (initData: FormInitData) => {
-      console.log('Received onFormInit event with data:', initData);
-
       try {
         initializeFormplayerStorage(initData.params?.profileId);
         const { formType: receivedFormType, savedData, formSchema } = initData;
@@ -931,6 +935,7 @@ function App() {
               }),
             );
           }
+          reportFormOpening(initData.operationId, 'failed');
           return; // Exit early
         }
 
@@ -967,6 +972,7 @@ function App() {
             if (params?.themeColors && typeof params.themeColors === 'object') {
               setCustomThemeColors(params.themeColors as CustomThemeColors);
             }
+            reportFormOpening(initData.operationId, 'pickerPending');
             setPendingFormInit(initData);
             setShowDraftSelector(true);
             setIsLoading(false);
@@ -979,6 +985,7 @@ function App() {
         initializeForm(initData);
         return { status: 'ok' };
       } catch (error) {
+        reportFormOpening(initData.operationId, 'failed');
         console.error('Error processing onFormInit data:', error);
         const errorMessage =
           error instanceof Error
@@ -1169,10 +1176,10 @@ function App() {
   // Handler for resuming a draft
   const handleResumeDraft = useCallback(
     (draftId: string) => {
-      const draft = draftService.getDraft(draftId);
+      const draft = readDraftForOpening(pendingFormInit?.operationId, () =>
+        draftService.getDraft(draftId),
+      );
       if (draft && pendingFormInit) {
-        console.log('Resuming draft:', draftId, draft);
-
         // Create new FormInitData with draft data as savedData
         const initDataWithDraft: FormInitData = {
           ...pendingFormInit,
@@ -1196,6 +1203,7 @@ function App() {
   // Handler for starting a new form (ignoring drafts)
   const handleStartNewForm = useCallback(() => {
     if (pendingFormInit) {
+      reportFormOpening(pendingFormInit.operationId, 'choice', 0);
       console.log('Starting new form, ignoring drafts');
       initializeForm(pendingFormInit, newDraftSessionKey());
       setShowDraftSelector(false);
@@ -1703,6 +1711,10 @@ function App() {
     return (
       <ThemeProvider theme={currentTheme}>
         <FormplayerLocaleContext.Provider value={uiLocale}>
+          <FormOpeningPaintMark
+            operationId={pendingFormInit.operationId}
+            stage="picker"
+          />
           <DraftSelector
             formType={pendingFormInit.formType}
             formVersion={resolveFormSchemaVersion(pendingFormInit.formSchema)}
@@ -1846,6 +1858,12 @@ function App() {
                   </Box>
                 ) : (
                   <>
+                    {initializedOperationId === formInitData?.operationId && (
+                      <FormOpeningPaintMark
+                        operationId={initializedOperationId}
+                        stage="render"
+                      />
+                    )}
                     <FormEvaluationProvider functions={extensionFunctions}>
                       <JsonForms
                         schema={schema}

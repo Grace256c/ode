@@ -15,6 +15,7 @@ import { profileActivity } from '../profiles/ProfileActivity';
 import { trackProfileHandlers } from './profileBridgeActivity';
 import { Alert, Platform } from 'react-native';
 import { i18n } from '../i18n/instance';
+import { formOpeningTraces } from '../diagnostics/FormOpeningTrace';
 import { logger } from '../diagnostics/logger';
 import * as ImagePicker from 'react-native-image-picker';
 import {
@@ -157,6 +158,7 @@ const startFormplayerOperation = (
     .toString(36)
     .substr(2, 9)}`;
 
+  formOpeningTraces.start(operationId, subObservationMode);
   return new Promise<FormCompletionResult>((resolve, reject) => {
     pendingFormOperations.set(operationId, {
       resolve,
@@ -177,6 +179,7 @@ const startFormplayerOperation = (
         skipDraftSelection,
       });
     } catch (error) {
+      formOpeningTraces.finish(operationId, 'failed');
       pendingFormOperations.delete(operationId);
       reject(error);
     }
@@ -229,6 +232,13 @@ export const resolveFormOperation = (
   operationId: string,
   result: FormCompletionResult,
 ) => {
+  const timingOutcome =
+    result.status === 'error'
+      ? 'failed'
+      : result.status === 'cancelled'
+        ? 'cancelled'
+        : 'incomplete';
+  formOpeningTraces.finish(operationId, timingOutcome);
   const operation = pendingFormOperations.get(operationId);
   if (operation) {
     operation.resolve(result);
@@ -263,6 +273,7 @@ export const resolveFormOperationByType = (
 };
 
 export const rejectFormOperation = (operationId: string, error: Error) => {
+  formOpeningTraces.finish(operationId, 'failed');
   const operation = pendingFormOperations.get(operationId);
   if (operation) {
     operation.reject(error);

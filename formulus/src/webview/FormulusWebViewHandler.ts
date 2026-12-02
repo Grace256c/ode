@@ -7,6 +7,10 @@
  */
 
 import { WebViewMessageEvent, WebView } from 'react-native-webview';
+import {
+  formOpeningTraces,
+  type ReadinessSource,
+} from '../diagnostics/FormOpeningTrace';
 import { persistWebViewConsole, webViewTag } from '../diagnostics/logger';
 import {
   createFormulusMessageHandlers,
@@ -43,6 +47,7 @@ export class FormulusWebViewMessageManager {
     }
   > = new Map();
   private nativeSideHandlers: ReturnType<typeof createFormulusMessageHandlers>;
+  private readinessSource?: ReadinessSource;
   private formInitRetryCount = 0;
   private static readonly FORM_INIT_MAX_RETRIES = 12; // 12 * 500ms = 6 seconds
   private formInitRetryTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -51,17 +56,12 @@ export class FormulusWebViewMessageManager {
   constructor(
     webViewRef: React.RefObject<WebView | null>,
     appName: string = 'WebView',
+    private readonly timingOperationId?: string,
   ) {
     this.webViewRef = webViewRef;
     this.appName = appName;
     this.logPrefix = `[${this.appName}]`;
     this.nativeSideHandlers = createFormulusMessageHandlers(); // Initialize native handlers
-  }
-
-  public setWebViewReady(isReady: boolean): void {
-    if (isReady) profileActivity.assertAvailable();
-    this.isWebViewReady = isReady;
-    if (isReady) this.processMessageQueue();
   }
 
   private queueMessage<T>(
@@ -70,6 +70,9 @@ export class FormulusWebViewMessageManager {
     resolve: (value: T | PromiseLike<T>) => void,
     reject: (reason?: unknown) => void,
   ): void {
+    if (callbackName === 'onFormInit') {
+      formOpeningTraces.mark(this.timingOperationId, 'queued');
+    }
     this.messageQueue.push({
       callbackName,
       data,
@@ -108,11 +111,12 @@ export class FormulusWebViewMessageManager {
       }
       return;
     }
+    const serialized = JSON.stringify(data);
     const script = `
       (function() {
         try {
           if (window.${callbackName}) {
-            Promise.resolve(window.${callbackName}(${JSON.stringify(data)}))
+            Promise.resolve(window.${callbackName}(${serialized}))
               .then(result => ({ type: 'response', requestId: '${requestId}', result }))
               .catch(error => ({ type: 'response', requestId: '${requestId}', error: String(error) }))
               .then(response => window.ReactNativeWebView.postMessage(JSON.stringify(response)));
@@ -133,6 +137,15 @@ export class FormulusWebViewMessageManager {
       })();
       true; // Return true to prevent iOS warning
     `;
+    if (callbackName === 'onFormInit') {
+      formOpeningTraces.measure(this.timingOperationId, {
+        payloadCodeUnits: serialized.length,
+      });
+      formOpeningTraces.recordDispatch(
+        this.timingOperationId,
+        this.readinessSource,
+      );
+    }
     this.webViewRef.current.injectJavaScript(script);
   }
 
@@ -148,6 +161,9 @@ export class FormulusWebViewMessageManager {
         Math.random().toString(36).substring(2, 15) + Date.now();
       const timeout = setTimeout(() => {
         if (this.pendingRequests.has(requestId)) {
+          if (callbackName === 'onFormInit') {
+            formOpeningTraces.finish(this.timingOperationId, 'timed_out');
+          }
           console.warn(
             `${this.logPrefix} Request timed out: ${callbackName}, ${requestId}`,
           );
@@ -182,8 +198,11 @@ export class FormulusWebViewMessageManager {
         return;
       }
 
-      if (type === 'formplayerReadyToReceiveInit') {
-        this.handleReadySignal(payload);
+      if (type === '__odeFormOpening') {
+        formOpeningTraces.receive(this.timingOperationId, payload);
+      } else if (type === 'formplayerReadyToReceiveInit') {
+        formOpeningTraces.mark(this.timingOperationId, 'ready');
+        this.handleReadySignal('explicit');
       } else if (type === 'onFormulusReady') {
         // Injection script sends onFormulusReady when API is injected (runs before
         // formplayer mounts). Formplayer sends formplayerReadyToReceiveInit when ready.
@@ -193,7 +212,8 @@ export class FormulusWebViewMessageManager {
         if (this.readySignalTimeout) clearTimeout(this.readySignalTimeout);
         this.readySignalTimeout = setTimeout(() => {
           this.readySignalTimeout = null;
-          this.handleReadySignal(payload);
+          formOpeningTraces.count(this.timingOperationId, 'fallbackTimerFires');
+          this.handleReadySignal('fallback');
         }, delayMs);
       } else if (type === 'response') {
         const actualRequestId = messageId || payload.requestId;
@@ -273,9 +293,12 @@ export class FormulusWebViewMessageManager {
     }
   };
 
-  private handleReadySignal(_data?: unknown): void {
+  private handleReadySignal(source: ReadinessSource): void {
     try {
-      this.setWebViewReady(true);
+      profileActivity.assertAvailable();
+      this.readinessSource ??= source;
+      this.isWebViewReady = true;
+      this.processMessageQueue();
       void this.nativeSideHandlers.onFormulusReady().catch(error => {
         console.warn(
           `${this.logPrefix} WebView ready handler unavailable:`,
@@ -359,6 +382,7 @@ export class FormulusWebViewMessageManager {
         pendingRequest.callbackName === 'onFormInit'
       ) {
         this.formInitRetryCount += 1;
+        formOpeningTraces.count(this.timingOperationId, 'retries');
         if (
           this.formInitRetryCount >
           FormulusWebViewMessageManager.FORM_INIT_MAX_RETRIES
@@ -366,6 +390,7 @@ export class FormulusWebViewMessageManager {
           console.error(
             `${this.logPrefix} Form init failed after ${this.formInitRetryCount} retries. Formplayer may not have loaded.`,
           );
+          formOpeningTraces.finish(this.timingOperationId, 'timed_out');
           pendingRequest.reject(
             new Error(
               'Formplayer did not load in time. Please close and try again.',
@@ -468,6 +493,7 @@ export class FormulusWebViewMessageManager {
   }
 
   public reset(): void {
+    formOpeningTraces.finish(this.timingOperationId, 'cancelled');
     disposeFormulusMessageHandlers(this.nativeSideHandlers);
     if (this.readySignalTimeout) {
       clearTimeout(this.readySignalTimeout);
@@ -488,6 +514,7 @@ export class FormulusWebViewMessageManager {
     );
     this.messageQueue = [];
     this.isWebViewReady = false;
+    this.readinessSource = undefined;
   }
 
   // Convenience methods for common actions (can be added in Phase 2/3)

@@ -98,6 +98,8 @@ import {
   type Listener,
 } from '../FormulusMessageHandlers';
 import { FormulusWebViewMessageManager } from '../FormulusWebViewHandler';
+import { formOpeningTraces } from '../../diagnostics/FormOpeningTrace';
+import { logger } from '../../diagnostics/logger';
 import { deferred } from '../../services/testUtils/profileMocks';
 import { trackProfileHandlers } from '../profileBridgeActivity';
 import ProfileStorage from '../../profiles/ProfileStorage';
@@ -269,6 +271,83 @@ test('manager reset rejects queued sends and clears delayed ready callbacks', as
   expect(ref.current.injectJavaScript).not.toHaveBeenCalled();
   jest.useRealTimers();
 });
+
+test.each(['fallback', 'explicit'] as const)(
+  'records %s readiness that enabled dispatch independently of the timer',
+  async source => {
+    jest.useFakeTimers();
+    const ref = { current: { injectJavaScript: jest.fn() } };
+    const manager = new FormulusWebViewMessageManager(
+      ref as never,
+      'Formplayer',
+      'opening',
+    );
+    const receive = (message: object) =>
+      manager.handleWebViewMessage({
+        nativeEvent: { data: JSON.stringify(message) },
+      } as never);
+    const requestId = (attempt: number) =>
+      /requestId: '([^']+)'/.exec(
+        ref.current.injectJavaScript.mock.calls[attempt][0],
+      )?.[1];
+
+    try {
+      formOpeningTraces.start('opening', false);
+      const init = manager.send('onFormInit', { operationId: 'opening' });
+      expect(ref.current.injectJavaScript).not.toHaveBeenCalled();
+      receive({ type: 'onFormulusReady' });
+      if (source === 'explicit')
+        receive({ type: 'formplayerReadyToReceiveInit' });
+      jest.advanceTimersByTime(1200);
+      receive({
+        type: 'response',
+        requestId: requestId(0),
+        error: 'Callback onFormInit not found',
+      });
+      receive({ type: 'formplayerReadyToReceiveInit' });
+      receive({
+        type: 'response',
+        requestId: requestId(1),
+        result: { status: 'ok' },
+      });
+      await expect(init).resolves.toEqual({ status: 'ok' });
+      receive({
+        type: '__odeFormOpening',
+        operationId: 'opening',
+        stage: 'initialized',
+      });
+      receive({
+        type: '__odeFormOpening',
+        operationId: 'another-opening',
+        stage: 'render',
+      });
+      expect(logger.info).not.toHaveBeenCalledWith(
+        'form-opening',
+        expect.any(String),
+      );
+      receive({
+        type: '__odeFormOpening',
+        operationId: 'opening',
+        stage: 'render',
+      });
+      expect(logger.info).toHaveBeenCalledWith(
+        'form-opening',
+        expect.stringContaining(`dispatchReadiness=${source}`),
+      );
+      expect(logger.info).toHaveBeenCalledWith(
+        'form-opening',
+        expect.stringMatching(/fallbackTimerFires=1/),
+      );
+      expect(logger.info).toHaveBeenCalledWith(
+        'form-opening',
+        expect.stringContaining('retries=1'),
+      );
+    } finally {
+      manager.reset();
+      jest.useRealTimers();
+    }
+  },
+);
 
 describe('headless host-resolved form version', () => {
   const { FormService } = require('../../services/FormService');
