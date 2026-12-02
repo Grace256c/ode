@@ -23,7 +23,6 @@ import { useScreenShellStyle } from '../hooks/useScreenShellStyle';
 import Icon from '@react-native-vector-icons/material-icons';
 import {
   resolveFormOperation,
-  resolveFormOperationByType,
   setActiveFormplayerModal,
   clearActiveFormplayerModalIfMatches,
 } from '../webview/FormulusMessageHandlers';
@@ -83,7 +82,7 @@ async function buildLinkedFormSpecs(
 
 interface FormplayerModalProps {
   visible: boolean;
-  timingOperationId?: string;
+  operationId?: string;
   isActive?: boolean;
   onClose: () => void;
 }
@@ -94,11 +93,11 @@ export interface FormplayerModalHandle {
     params: Record<string, unknown> | null,
     observationId: string | null,
     existingObservationData: Record<string, unknown> | null,
-    operationId: string | null,
     subObservationMode?: boolean,
     skipFinalize?: boolean,
     skipDraftSelection?: boolean,
-  ) => void;
+    isLive?: () => boolean,
+  ) => Promise<void>;
   handleSubmission: (data: {
     formType: string;
     finalData: Record<string, unknown>;
@@ -111,7 +110,7 @@ export interface FormplayerModalHandle {
 }
 
 const FormplayerModal = forwardRef<FormplayerModalHandle, FormplayerModalProps>(
-  ({ visible, isActive = true, onClose, timingOperationId }, ref) => {
+  ({ visible, isActive = true, onClose, operationId }, ref) => {
     const webViewRef = useRef<CustomAppWebViewHandle>(null);
     // Snapshot the opening spec; bundle/cache refreshes must not change this session.
     const sessionFormVersionRef = useRef('1.0');
@@ -206,11 +205,8 @@ const FormplayerModal = forwardRef<FormplayerModalHandle, FormplayerModalProps>(
       string,
       unknown
     > | null>(null);
-    const [currentOperationId, setCurrentOperationId] = useState<string | null>(
-      null,
-    );
 
-    // Track if form has been successfully submitted to avoid double resolution
+    // A submitted form must not recreate its draft during close.
     const [formSubmitted, setFormSubmitted] = useState(false);
 
     // Sub-observation (embedded child) forms: return JSON only; do not persist as top-level observations.
@@ -246,27 +242,6 @@ const FormplayerModal = forwardRef<FormplayerModalHandle, FormplayerModalProps>(
         clearTimeout(closeTimeoutRef.current);
       }
 
-      // Only resolve with cancelled status if form hasn't been successfully submitted AND we have a valid operation
-      if (!formSubmitted && currentOperationId) {
-        const completionResult: FormCompletionResult = {
-          status: 'cancelled',
-          formType: currentFormType || 'unknown',
-          message: 'Form was closed without submission',
-        };
-
-        resolveFormOperation(currentOperationId, completionResult);
-        // Clear the operation ID immediately to prevent double resolution
-        setCurrentOperationId(null);
-      } else if (!formSubmitted && currentFormType) {
-        const completionResult: FormCompletionResult = {
-          status: 'cancelled',
-          formType: currentFormType,
-          message: 'Form was closed without submission',
-        };
-
-        resolveFormOperationByType(currentFormType, completionResult);
-      }
-
       geolocationService.endObservationSession();
       onClose();
 
@@ -274,7 +249,7 @@ const FormplayerModal = forwardRef<FormplayerModalHandle, FormplayerModalProps>(
       closeTimeoutRef.current = setTimeout(() => {
         setIsClosing(false);
       }, 500);
-    }, [onClose, currentOperationId, currentFormType, formSubmitted]);
+    }, [onClose]);
 
     // Create a debounced close handler to prevent multiple rapid close attempts
     const performClose = useCallback(async () => {
@@ -346,8 +321,6 @@ const FormplayerModal = forwardRef<FormplayerModalHandle, FormplayerModalProps>(
       });
     }, [isClosing, isSubmitting, performClose, showConfirm, t]);
 
-    // Removed closeFormplayer event listener - now using direct promise-based submission handling
-
     // Cleanup timeout on unmount
     useEffect(() => {
       return () => {
@@ -374,12 +347,13 @@ const FormplayerModal = forwardRef<FormplayerModalHandle, FormplayerModalProps>(
       params: Record<string, unknown> | null,
       observationId: string | null,
       existingObservationData: Record<string, unknown> | null,
-      operationId: string | null,
       subObservationMode: boolean = false,
       skipFinalize: boolean = false,
       skipDraftSelection: boolean = false,
+      isLive = () => true,
     ) =>
       profileActivity.run('Formplayer initialize', async () => {
+        if (!isLive()) return;
         formOpeningTraces.mark(operationId, 'native');
         // Check if WebView is ready, if not log a warning (retry logic will handle it)
         if (!webViewReady) {
@@ -417,7 +391,6 @@ const FormplayerModal = forwardRef<FormplayerModalHandle, FormplayerModalProps>(
         setCurrentFormDisplayName(displayName);
         setCurrentObservationData(existingObservationData);
         setCurrentParams(params);
-        setCurrentOperationId(operationId);
         setFormSubmitted(false); // Reset submission flag for new form
 
         // Forward the custom app's theme colors to the Formplayer WebView so
@@ -522,6 +495,7 @@ const FormplayerModal = forwardRef<FormplayerModalHandle, FormplayerModalProps>(
           // Continue without extensions - not a fatal error
         }
 
+        if (!isLive()) return;
         if (!formType.schema) {
           formOpeningTraces.finish(operationId, 'failed');
           console.error(
@@ -651,7 +625,7 @@ const FormplayerModal = forwardRef<FormplayerModalHandle, FormplayerModalProps>(
         });
 
         const formInitData = {
-          operationId: operationId ?? undefined,
+          operationId,
           formType: formType.id,
           observationId: observationId,
           params: formParams,
@@ -666,6 +640,7 @@ const FormplayerModal = forwardRef<FormplayerModalHandle, FormplayerModalProps>(
           linkedFormSpecs: await buildLinkedFormSpecs(formType.schema),
         } as FormInitData;
 
+        if (!isLive()) return;
         formOpeningTraces.mark(operationId, 'prepared');
         if (!webViewRef.current) {
           formOpeningTraces.finish(operationId, 'failed');
@@ -678,6 +653,7 @@ const FormplayerModal = forwardRef<FormplayerModalHandle, FormplayerModalProps>(
         try {
           await webViewRef.current.sendFormInit(formInitData);
         } catch (error) {
+          if (!isLive()) return;
           formOpeningTraces.finish(operationId, 'failed');
           console.error(
             'FormplayerModal: Error sending form init data:',
@@ -757,12 +733,8 @@ const FormplayerModal = forwardRef<FormplayerModalHandle, FormplayerModalProps>(
               formType: formType,
             };
 
-            if (currentOperationId) {
-              resolveFormOperation(currentOperationId, completionResult);
-              setCurrentOperationId(null);
-            } else {
-              resolveFormOperationByType(formType, completionResult);
-            }
+            if (operationId)
+              resolveFormOperation(operationId, completionResult);
 
             if (subObservationModeRef.current && skipFinalizeRef.current) {
               setIsSubmitting(false);
@@ -803,11 +775,7 @@ const FormplayerModal = forwardRef<FormplayerModalHandle, FormplayerModalProps>(
                   : 'Unknown error occurred',
             };
 
-            if (currentOperationId) {
-              resolveFormOperation(currentOperationId, errorResult);
-            } else {
-              resolveFormOperationByType(formType, errorResult);
-            }
+            if (operationId) resolveFormOperation(operationId, errorResult);
 
             showConfirm({
               title: t('common.error'),
@@ -819,7 +787,7 @@ const FormplayerModal = forwardRef<FormplayerModalHandle, FormplayerModalProps>(
             throw error;
           }
         }),
-      [currentObservationId, currentOperationId, onClose, showConfirm, t],
+      [currentObservationId, operationId, onClose, showConfirm, t],
     );
 
     // Register/unregister modal with message handlers and reset form state.
@@ -935,7 +903,7 @@ const FormplayerModal = forwardRef<FormplayerModalHandle, FormplayerModalProps>(
               appUrl={formplayerUri}
               iosReadAccessUrl={formplayerReadAccessUrl}
               appName="Formplayer"
-              timingOperationId={timingOperationId}
+              timingOperationId={operationId}
               backgroundColor={themeColors.background as string}
               onLoadEndProp={handleWebViewLoad}
               onDraftFlushed={handleDraftFlushed}

@@ -140,8 +140,6 @@ const pendingFormOperations = new Map<
   {
     resolve: (result: FormCompletionResult) => void;
     reject: (error: Error) => void;
-    formType: string;
-    startTime: number;
   }
 >();
 
@@ -163,8 +161,6 @@ const startFormplayerOperation = (
     pendingFormOperations.set(operationId, {
       resolve,
       reject,
-      formType,
-      startTime: Date.now(),
     });
 
     try {
@@ -241,34 +237,8 @@ export const resolveFormOperation = (
   formOpeningTraces.finish(operationId, timingOutcome);
   const operation = pendingFormOperations.get(operationId);
   if (operation) {
-    operation.resolve(result);
     pendingFormOperations.delete(operationId);
-  }
-};
-
-// Helper to resolve operation by form type (fallback when operationId is not available)
-export const resolveFormOperationByType = (
-  formType: string,
-  result: FormCompletionResult,
-) => {
-  // Find the most recent operation for this form type
-  let mostRecentOperation: string | null = null;
-  let mostRecentTime = 0;
-
-  for (const [operationId, operation] of pendingFormOperations.entries()) {
-    if (
-      operation.formType === formType &&
-      operation.startTime > mostRecentTime
-    ) {
-      mostRecentOperation = operationId;
-      mostRecentTime = operation.startTime;
-    }
-  }
-
-  if (mostRecentOperation) {
-    resolveFormOperation(mostRecentOperation, result);
-  } else {
-    console.warn(`No pending operation found for form type: ${formType}`);
+    operation.resolve(result);
   }
 };
 
@@ -276,8 +246,8 @@ export const rejectFormOperation = (operationId: string, error: Error) => {
   formOpeningTraces.finish(operationId, 'failed');
   const operation = pendingFormOperations.get(operationId);
   if (operation) {
-    operation.reject(error);
     pendingFormOperations.delete(operationId);
+    operation.reject(error);
   }
 };
 

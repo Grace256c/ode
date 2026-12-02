@@ -100,6 +100,7 @@ import {
 import { FormulusWebViewMessageManager } from '../FormulusWebViewHandler';
 import { formOpeningTraces } from '../../diagnostics/FormOpeningTrace';
 import { logger } from '../../diagnostics/logger';
+import { FormplayerOpenings } from '../../services/FormplayerOpenings';
 import { deferred } from '../../services/testUtils/profileMocks';
 import { trackProfileHandlers } from '../profileBridgeActivity';
 import ProfileStorage from '../../profiles/ProfileStorage';
@@ -173,6 +174,99 @@ test('bridge form completion releases its tracked session', async () => {
   await expect(form).resolves.toBe(result);
   expect(profileActivity.isBusy()).toBe(false);
   appEvents.removeListener('openFormplayerRequested', listener);
+});
+
+test('opening failures and close settle only their caller and finish the trace once', async () => {
+  const openings = new FormplayerOpenings(resolveFormOperation);
+  const mounted = deferred<string>();
+  const lookup = deferred<{ id: string }[]>();
+  let firstId = '';
+  const listener: Listener = payload => {
+    const { operationId, formType } = payload as {
+      operationId: string;
+      formType: string;
+    };
+    const first = !firstId;
+    if (first) firstId = operationId;
+    void openings.open(operationId, formType, {
+      loadSpecs: () =>
+        first ? lookup.promise : Promise.resolve([{ id: formType }]),
+      mount: () => mounted.resolve(operationId),
+      getInitializer: () => undefined,
+      showFailure: jest.fn(),
+    });
+  };
+  appEvents.addListener('openFormplayerRequested', listener);
+  try {
+    const first = openFormplayerFromNative('person');
+    const second = openFormplayerFromNative('person');
+    const secondId = await mounted.promise;
+    lookup.resolve([{ id: 'other' }]);
+    await expect(first).resolves.toMatchObject({
+      status: 'error',
+      formType: 'person',
+    });
+    expect(profileActivity.isBusy()).toBe(true);
+    openings.close(secondId);
+    openings.close(secondId);
+    resolveFormOperation(firstId, { status: 'cancelled', formType: 'person' });
+    await expect(second).resolves.toMatchObject({
+      status: 'cancelled',
+      formType: 'person',
+    });
+    expect(profileActivity.isBusy()).toBe(false);
+    expect(
+      jest
+        .mocked(logger.info)
+        .mock.calls.filter(([tag]) => tag === 'form-opening'),
+    ).toEqual([
+      ['form-opening', expect.stringMatching(/session=(\d+) .*outcome=failed/)],
+      [
+        'form-opening',
+        expect.stringMatching(/session=(\d+) .*outcome=cancelled/),
+      ],
+    ]);
+    const traceMessages = jest
+      .mocked(logger.info)
+      .mock.calls.filter(([tag]) => tag === 'form-opening')
+      .map(([, message]) => message.split(' ')[0]);
+    expect(new Set(traceMessages).size).toBe(2);
+  } finally {
+    openings.dispose();
+    appEvents.removeListener('openFormplayerRequested', listener);
+  }
+});
+
+test('early close releases the caller while actual lookup work still blocks profile switching', async () => {
+  const openings = new FormplayerOpenings(resolveFormOperation);
+  const lookup = deferred<{ id: string }[]>();
+  let operationId = '';
+  let opening: Promise<void> | undefined;
+  const mount = jest.fn();
+  const listener: Listener = payload => {
+    operationId = (payload as { operationId: string }).operationId;
+    opening = openings.open(operationId, 'person', {
+      loadSpecs: () =>
+        profileActivity.run('Initialize forms', () => lookup.promise),
+      mount,
+      getInitializer: () => undefined,
+      showFailure: jest.fn(),
+    });
+  };
+  appEvents.addListener('openFormplayerRequested', listener);
+  try {
+    const caller = openFormplayerFromNative('person');
+    expect(openings.close(operationId)).toBe(true);
+    await expect(caller).resolves.toMatchObject({ status: 'cancelled' });
+    expect(profileActivity.isBusy()).toBe(true);
+    lookup.resolve([{ id: 'person' }]);
+    await opening;
+    expect(profileActivity.isBusy()).toBe(false);
+    expect(mount).not.toHaveBeenCalled();
+  } finally {
+    openings.dispose();
+    appEvents.removeListener('openFormplayerRequested', listener);
+  }
 });
 
 test('revision count is profile-owned while theme remains global', async () => {

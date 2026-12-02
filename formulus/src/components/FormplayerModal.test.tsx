@@ -1,6 +1,8 @@
 import React from 'react';
 import { act, render } from '@testing-library/react-native';
 import FormplayerModal, { FormplayerModalHandle } from './FormplayerModal';
+import { localeSettingsService } from '../services/LocaleSettingsService';
+import { deferred } from '../services/testUtils/profileMocks';
 import { FormSpec } from '../services/FormService';
 import { createFormulusMessageHandlers } from '../webview/FormulusMessageHandlers';
 
@@ -147,7 +149,12 @@ test.each([false, true])(
   async edit => {
     const ref = React.createRef<FormplayerModalHandle>();
     const screen = render(
-      <FormplayerModal visible ref={ref} onClose={jest.fn()} />,
+      <FormplayerModal
+        visible
+        operationId="opening"
+        ref={ref}
+        onClose={jest.fn()}
+      />,
     );
     const spec: FormSpec = {
       id: 'person',
@@ -163,11 +170,10 @@ test.each([false, true])(
         null,
         edit ? 'existing' : null,
         null,
-        null,
       );
     });
     expect(mockInit).toHaveBeenCalledWith(
-      expect.objectContaining({ formType: 'person' }),
+      expect.objectContaining({ formType: 'person', operationId: 'opening' }),
     );
     // Mutating the available spec must not change the opened session's snapshot.
     spec.schemaVersion = '3';
@@ -203,3 +209,50 @@ test.each([false, true])(
     screen.unmount();
   },
 );
+
+test('a retired modal cannot dispatch form init after asynchronous preparation', async () => {
+  const locale = deferred<'en'>();
+  const resolveLocale = jest
+    .spyOn(localeSettingsService, 'resolveActiveLocale')
+    .mockImplementationOnce(() => locale.promise);
+  const ref = React.createRef<FormplayerModalHandle>();
+  render(
+    <FormplayerModal
+      visible
+      operationId="retired"
+      ref={ref}
+      onClose={jest.fn()}
+    />,
+  );
+  let live = true;
+  const spec: FormSpec = {
+    id: 'person',
+    name: 'Person',
+    description: '',
+    schemaVersion: '2',
+    schema: { type: 'object' },
+    uiSchema: {},
+  };
+  try {
+    await act(async () => {
+      const result = ref.current!.initializeForm(
+        spec,
+        null,
+        null,
+        null,
+        false,
+        false,
+        false,
+        () => live,
+      );
+      expect(resolveLocale).toHaveBeenCalledTimes(1);
+      live = false;
+      locale.resolve('en');
+      await result;
+    });
+    expect(mockInit).not.toHaveBeenCalled();
+    expect(mockConfirm).not.toHaveBeenCalled();
+  } finally {
+    resolveLocale.mockRestore();
+  }
+});
